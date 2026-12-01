@@ -3,89 +3,132 @@ name: Runner
 on:
   workflow_dispatch:
 
+env:
+  MODEL_NAME: "hf.co/bartowski/Qwen2.5-Coder-3B-Instruct-abliterated-GGUF:Q5_K_M"
+  OLLAMA_HOST: "0.0.0.0:11434"
+  OLLAMA_ORIGINS: "*"
+  OLLAMA_NUM_PARALLEL: "1"
+  OLLAMA_MAX_LOADED_MODELS: "1"
+  OLLAMA_NUM_THREADS: "4"
+  OLLAMA_KEEP_ALIVE: "-1"
+
 jobs:
-  run-ollama:
+  run:
     runs-on: ubuntu-latest
+    timeout-minutes: 330
+    env:
+      OLLAMA_MODELS: "${{ github.workspace }}/models-cache"
+
     steps:
-      - name: Cache Ollama Model
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Ollama models
         uses: actions/cache@v4
         with:
-          path: ~/.ollama
-          key: ollama-multi-models-${{ runner.os }}-${{ hashFiles('**/ollama') }}
+          path: |
+            ${{ github.workspace }}/models-cache
+          key: ollama-qwen25-coder-3b-abliterated-q5km-${{ hashFiles('.github/workflows/**') }}-v1
           restore-keys: |
-            ollama-multi-models-${{ runner.os }}-
+            ollama-qwen25-coder-3b-abliterated-q5km-
 
-      - name: Install
+      - name: Setup Ollama and cloudflared
         run: |
+          set -euo pipefail
+          mkdir -p "$OLLAMA_MODELS"
           curl -fsSL https://ollama.com/install.sh | sh
-
-      - name: Installation 
-        run: |
-          curl -L --output cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          curl -L --fail --retry 3 --retry-delay 2 --output cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
           chmod +x cloudflared
 
-      - name: Run
+      - name: Serve and warm up model
         run: |
-          pkill ollama || true
+          set -euo pipefail
+          sudo systemctl stop ollama 2>/dev/null || true
+          sudo pkill -x ollama 2>/dev/null || true
           sleep 2
-          export OLLAMA_HOST="0.0.0.0:11434"
-          export OLLAMA_ORIGINS="*"
-          
-          export OLLAMA_NUM_PARALLEL=1
-          export OLLAMA_MAX_LOADED_MODELS=1
-          export OLLAMA_NUM_THREADS=2
-          
-          nohup ollama serve > /dev/null 2>&1 &
-          sleep 3
-          
-          ollama pull starcoder2:3b
 
-      - name: finish
-        run: |
-          nohup ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 &
-          
-          TUNNEL_URL=""
-          for i in {1..25}; do
-            sleep 3
-            TUNNEL_URL=$(grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' cf.log | tail -n 1)
-            if [ -n "$TUNNEL_URL" ]; then
+          nohup ollama serve > ollama.log 2>&1 < /dev/null &
+
+          READY=0
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:11434/api/tags > /dev/null; then
+              READY=1
               break
             fi
+            sleep 1
           done
 
-          echo "Tunnel URL: $TUNNEL_URL"
-          SERVER_ID="github_runner_${{ github.run_id }}"
-
-          if [ -n "$TUNNEL_URL" ]; then
-            RESPONSE=$(curl -s -X POST "${{ secrets.LUNES_HOST_URL }}/register" \
-              -H "Content-Type: application/json" \
-              -H "x-api-key: ${{ secrets.WORKER_API_KEY }}" \
-              -d "{\"url\": \"$TUNNEL_URL\", \"provider\": \"github_runner\", \"serverId\": \"$SERVER_ID\"}")
-            echo "Register Response: $RESPONSE"
-          else
-            echo "Error: Tunnel URL not found!"
+          if [ "$READY" -ne 1 ]; then
+            echo "Ollama failed to start"
+            cat ollama.log
             exit 1
           fi
 
-      - name: Keep
+          ollama pull "$MODEL_NAME"
+          ollama list
+
+          curl -sf -X POST http://127.0.0.1:11434/api/generate \
+            -H "Content-Type: application/json" \
+            -d "{\"model\":\"${MODEL_NAME}\",\"prompt\":\"hi\",\"stream\":false,\"keep_alive\":-1,\"options\":{\"num_predict\":1,\"num_ctx\":2048}}" > /dev/null
+
+      - name: Start tunnel
         run: |
-          SERVER_ID="github_runner_${{ github.run_id }}"
-          END_TIME=$(( $(date +%s) + 21300 ))
-          while [ $(date +%s) -lt $END_TIME ]; do
-            RESPONSE=$(curl -s -X POST "${{ secrets.LUNES_HOST_URL }}/ping" \
-              -H "Content-Type: application/json" \
-              -H "x-api-key: ${{ secrets.WORKER_API_KEY }}" \
-              -d "{\"serverId\": \"$SERVER_ID\"}")
-            echo "Ping Response: $RESPONSE"
-            sleep 120
+          set -euo pipefail
+          curl -sf http://127.0.0.1:11434/api/tags > /dev/null
+
+          TUNNEL_URL=""
+          for attempt in 1 2 3 4; do
+            pkill -f "cloudflared tunnel" 2>/dev/null || true
+            rm -f cf.log
+            touch cf.log
+
+            nohup ./cloudflared tunnel --url http://127.0.0.1:11434 --http-host-header "localhost:11434" > cf.log 2>&1 < /dev/null &
+
+            for i in $(seq 1 20); do
+              sleep 2
+              TUNNEL_URL=$(grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' cf.log | tail -n 1 || true)
+              if [ -n "$TUNNEL_URL" ]; then
+                break
+              fi
+              if grep -q "status 429" cf.log 2>/dev/null; then
+                break
+              fi
+            done
+
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+
+            echo "Quick tunnel attempt $attempt failed or hit 429, waiting before retry..."
+            sleep $((attempt * 15))
           done
 
-      - name: Unre
-        if: always()
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Failed to get quick tunnel URL after retries"
+            cat cf.log || true
+            rm -f cf.log
+            exit 1
+          fi
+
+          ENCODED_URL=$(printf "%s" "$TUNNEL_URL" | base64 -w 0)
+          SPACED_URL=$(printf "%s" "$TUNNEL_URL" | sed 's/./& /g')
+          SPACED_B64=$(printf "%s" "$ENCODED_URL" | sed 's/./& /g')
+          rm -f cf.log
+
+          echo "Tunnel URL: $SPACED_URL"
+          echo "Tunnel (b64): $SPACED_B64"
+          echo "Model: $MODEL_NAME"
+
+      - name: Keep runner alive
         run: |
-          SERVER_ID="github_runner_${{ github.run_id }}"
-          curl -s -X POST "${{ secrets.LUNES_HOST_URL }}/unregister" \
-            -H "Content-Type: application/json" \
-            -H "x-api-key: ${{ secrets.WORKER_API_KEY }}" \
-            -d "{\"serverId\": \"$SERVER_ID\"}" > /dev/null
-            
+          END_TIME=$(( $(date +%s) + 18000 ))
+          while [ $(date +%s) -lt $END_TIME ]; do
+            if ! curl -sf http://127.0.0.1:11434/api/tags > /dev/null; then
+              echo "Ollama healthcheck failed"
+              cat ollama.log || true
+              exit 1
+            fi
+            sleep 120
+          done
+          
